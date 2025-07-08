@@ -6,16 +6,20 @@
 (define-constant ERR_TRANSFER_FAILED (err u104))
 (define-constant ERR_ALREADY_INITIALIZED (err u105))
 (define-constant ERR_NOT_INITIALIZED (err u106))
+(define-constant ERR_WITHDRAWAL_DELAY_ACTIVE (err u107))
+(define-constant DEFAULT_WITHDRAWAL_DELAY u144)
 
 (define-data-var contract-initialized bool false)
 (define-data-var total-deposits uint u0)
 (define-data-var total-withdrawals uint u0)
 (define-data-var emergency-stop bool false)
+(define-data-var withdrawal-delay uint DEFAULT_WITHDRAWAL_DELAY)
 
 (define-map user-balances principal uint)
 (define-map withdrawal-locks principal bool)
 (define-map user-deposit-count principal uint)
 (define-map user-withdrawal-count principal uint)
+(define-map user-last-deposit-time principal uint)
 
 (define-private (is-contract-caller)
   (if (is-eq contract-caller tx-sender)
@@ -56,6 +60,17 @@
 (define-private (check-emergency-stop)
   (if (var-get emergency-stop) ERR_UNAUTHORIZED (ok true)))
 
+(define-private (check-withdrawal-delay (user principal))
+  (let ((last-deposit-time (default-to u0 (map-get? user-last-deposit-time user)))
+        (current-block-height burn-block-height)
+        (delay-period (var-get withdrawal-delay)))
+    (if (> (+ last-deposit-time delay-period) current-block-height)
+        ERR_WITHDRAWAL_DELAY_ACTIVE
+        (ok true))))
+
+(define-private (update-last-deposit-time (user principal))
+  (map-set user-last-deposit-time user burn-block-height))
+
 (define-private (perform-withdrawal-transfer (recipient principal) (amount uint))
   (as-contract (stx-transfer? amount tx-sender recipient)))
 
@@ -64,6 +79,7 @@
     (try! (check-reentrancy user))
     (try! (validate-amount amount))
     (try! (check-emergency-stop))
+    (try! (check-withdrawal-delay user))
     (try! (is-contract-caller))
     
     (let ((user-balance (get-user-balance user)))
@@ -105,6 +121,7 @@
       (set-user-balance tx-sender (+ current-balance amount))
       (update-total-deposits amount)
       (increment-deposit-count tx-sender)
+      (update-last-deposit-time tx-sender)
       (ok amount))))
 
 (define-public (withdraw (amount uint))
@@ -135,6 +152,12 @@
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
     (var-set emergency-stop stop)
     (ok stop)))
+
+(define-public (set-withdrawal-delay (delay uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (var-set withdrawal-delay delay)
+    (ok delay)))
 
 (define-read-only (get-balance (user principal))
   (ok (get-user-balance user)))
@@ -170,3 +193,29 @@
 
 (define-read-only (get-net-deposits)
   (ok (- (var-get total-deposits) (var-get total-withdrawals))))
+
+(define-read-only (get-withdrawal-delay)
+  (ok (var-get withdrawal-delay)))
+
+(define-read-only (get-withdrawal-eligibility (user principal))
+  (let ((last-deposit-time (default-to u0 (map-get? user-last-deposit-time user)))
+        (current-block-height burn-block-height)
+        (delay-period (var-get withdrawal-delay)))
+    (ok {
+      last-deposit-time: last-deposit-time,
+      current-block-height: current-block-height,
+      delay-period: delay-period,
+      eligible-at-block: (+ last-deposit-time delay-period),
+      is-eligible: (<= (+ last-deposit-time delay-period) current-block-height)
+    })))
+
+(define-read-only (get-blocks-until-withdrawal (user principal))
+  (let ((last-deposit-time (default-to u0 (map-get? user-last-deposit-time user)))
+        (current-block-height burn-block-height)
+        (delay-period (var-get withdrawal-delay))
+        (eligible-at-block (+ last-deposit-time delay-period)))
+    (ok (if (<= eligible-at-block current-block-height)
+            u0
+            (- eligible-at-block current-block-height)))))
+
+
