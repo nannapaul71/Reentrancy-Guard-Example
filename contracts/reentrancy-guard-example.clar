@@ -7,19 +7,25 @@
 (define-constant ERR_ALREADY_INITIALIZED (err u105))
 (define-constant ERR_NOT_INITIALIZED (err u106))
 (define-constant ERR_WITHDRAWAL_DELAY_ACTIVE (err u107))
+(define-constant ERR_DAILY_LIMIT_EXCEEDED (err u108))
 (define-constant DEFAULT_WITHDRAWAL_DELAY u144)
+(define-constant DEFAULT_DAILY_LIMIT u1000000)
+(define-constant BLOCKS_PER_DAY u144)
 
 (define-data-var contract-initialized bool false)
 (define-data-var total-deposits uint u0)
 (define-data-var total-withdrawals uint u0)
 (define-data-var emergency-stop bool false)
 (define-data-var withdrawal-delay uint DEFAULT_WITHDRAWAL_DELAY)
+(define-data-var daily-withdrawal-limit uint DEFAULT_DAILY_LIMIT)
 
 (define-map user-balances principal uint)
 (define-map withdrawal-locks principal bool)
 (define-map user-deposit-count principal uint)
 (define-map user-withdrawal-count principal uint)
 (define-map user-last-deposit-time principal uint)
+(define-map user-daily-withdrawn principal uint)
+(define-map user-daily-reset-time principal uint)
 
 (define-private (is-contract-caller)
   (if (is-eq contract-caller tx-sender)
@@ -71,6 +77,32 @@
 (define-private (update-last-deposit-time (user principal))
   (map-set user-last-deposit-time user burn-block-height))
 
+(define-private (get-daily-start-block (current-block uint))
+  (let ((days-passed (/ current-block BLOCKS_PER_DAY)))
+    (* days-passed BLOCKS_PER_DAY)))
+
+(define-private (check-daily-limit (user principal) (amount uint))
+  (let ((current-block burn-block-height)
+        (daily-start (get-daily-start-block current-block))
+        (last-reset (default-to u0 (map-get? user-daily-reset-time user)))
+        (current-withdrawn (if (>= last-reset daily-start)
+                             (default-to u0 (map-get? user-daily-withdrawn user))
+                             u0))
+        (daily-limit (var-get daily-withdrawal-limit)))
+    (if (> (+ current-withdrawn amount) daily-limit)
+        ERR_DAILY_LIMIT_EXCEEDED
+        (ok true))))
+
+(define-private (update-daily-withdrawal (user principal) (amount uint))
+  (let ((current-block burn-block-height)
+        (daily-start (get-daily-start-block current-block))
+        (last-reset (default-to u0 (map-get? user-daily-reset-time user)))
+        (current-withdrawn (if (>= last-reset daily-start)
+                             (default-to u0 (map-get? user-daily-withdrawn user))
+                             u0)))
+    (map-set user-daily-withdrawn user (+ current-withdrawn amount))
+    (map-set user-daily-reset-time user current-block)))
+
 (define-private (perform-withdrawal-transfer (recipient principal) (amount uint))
   (as-contract (stx-transfer? amount tx-sender recipient)))
 
@@ -80,6 +112,7 @@
     (try! (validate-amount amount))
     (try! (check-emergency-stop))
     (try! (check-withdrawal-delay user))
+    (try! (check-daily-limit user amount))
     (try! (is-contract-caller))
     
     (let ((user-balance (get-user-balance user)))
@@ -90,6 +123,7 @@
       (set-user-balance user (- user-balance amount))
       (update-total-withdrawals amount)
       (increment-withdrawal-count user)
+      (update-daily-withdrawal user amount)
       
       (match (perform-withdrawal-transfer user amount)
         success (begin
@@ -98,6 +132,13 @@
         error (begin
           (set-user-balance user user-balance)
           (var-set total-withdrawals (- (var-get total-withdrawals) amount))
+          (let ((current-block burn-block-height)
+                (daily-start (get-daily-start-block current-block))
+                (last-reset (default-to u0 (map-get? user-daily-reset-time user)))
+                (current-withdrawn (if (>= last-reset daily-start)
+                                     (default-to u0 (map-get? user-daily-withdrawn user))
+                                     u0)))
+            (map-set user-daily-withdrawn user (- current-withdrawn amount)))
           (set-withdrawal-lock user false)
           ERR_TRANSFER_FAILED)))))
 
@@ -159,6 +200,12 @@
     (var-set withdrawal-delay delay)
     (ok delay)))
 
+(define-public (set-daily-withdrawal-limit (limit uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (var-set daily-withdrawal-limit limit)
+    (ok limit)))
+
 (define-read-only (get-balance (user principal))
   (ok (get-user-balance user)))
 
@@ -218,4 +265,28 @@
             u0
             (- eligible-at-block current-block-height)))))
 
+(define-read-only (get-daily-withdrawal-limit)
+  (ok (var-get daily-withdrawal-limit)))
 
+(define-read-only (get-daily-withdrawal-status (user principal))
+  (let ((current-block burn-block-height)
+        (daily-start (get-daily-start-block current-block))
+        (last-reset (default-to u0 (map-get? user-daily-reset-time user)))
+        (current-withdrawn (if (>= last-reset daily-start)
+                             (default-to u0 (map-get? user-daily-withdrawn user))
+                             u0))
+        (daily-limit (var-get daily-withdrawal-limit)))
+    (ok {
+      daily-limit: daily-limit,
+      current-withdrawn: current-withdrawn,
+      remaining-limit: (- daily-limit current-withdrawn),
+      reset-at-block: (+ daily-start BLOCKS_PER_DAY)
+    })))
+
+(define-read-only (get-user-daily-withdrawn (user principal))
+  (let ((current-block burn-block-height)
+        (daily-start (get-daily-start-block current-block))
+        (last-reset (default-to u0 (map-get? user-daily-reset-time user))))
+    (ok (if (>= last-reset daily-start)
+            (default-to u0 (map-get? user-daily-withdrawn user))
+            u0))))
