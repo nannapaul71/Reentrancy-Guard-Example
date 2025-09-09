@@ -8,8 +8,15 @@
 (define-constant ERR_NOT_INITIALIZED (err u106))
 (define-constant ERR_WITHDRAWAL_DELAY_ACTIVE (err u107))
 (define-constant ERR_DAILY_LIMIT_EXCEEDED (err u108))
+(define-constant ERR_INSUFFICIENT_APPROVERS (err u109))
+(define-constant ERR_ALREADY_APPROVED (err u110))
+(define-constant ERR_WITHDRAWAL_REQUEST_NOT_FOUND (err u111))
+(define-constant ERR_WITHDRAWAL_ALREADY_EXECUTED (err u112))
+(define-constant ERR_UNAUTHORIZED_APPROVER (err u113))
 (define-constant DEFAULT_WITHDRAWAL_DELAY u144)
 (define-constant DEFAULT_DAILY_LIMIT u1000000)
+(define-constant DEFAULT_MULTISIG_THRESHOLD u2)
+(define-constant DEFAULT_MULTISIG_AMOUNT_THRESHOLD u500000)
 (define-constant BLOCKS_PER_DAY u144)
 
 (define-data-var contract-initialized bool false)
@@ -18,6 +25,9 @@
 (define-data-var emergency-stop bool false)
 (define-data-var withdrawal-delay uint DEFAULT_WITHDRAWAL_DELAY)
 (define-data-var daily-withdrawal-limit uint DEFAULT_DAILY_LIMIT)
+(define-data-var multisig-threshold uint DEFAULT_MULTISIG_THRESHOLD)
+(define-data-var multisig-amount-threshold uint DEFAULT_MULTISIG_AMOUNT_THRESHOLD)
+(define-data-var withdrawal-request-nonce uint u0)
 
 (define-map user-balances principal uint)
 (define-map withdrawal-locks principal bool)
@@ -26,6 +36,9 @@
 (define-map user-last-deposit-time principal uint)
 (define-map user-daily-withdrawn principal uint)
 (define-map user-daily-reset-time principal uint)
+(define-map withdrawal-requests uint {user: principal, amount: uint, approvals-count: uint, executed: bool, created-at: uint})
+(define-map withdrawal-approvers {request-id: uint, approver: principal} bool)
+(define-map authorized-approvers principal bool)
 
 (define-private (is-contract-caller)
   (if (is-eq contract-caller tx-sender)
@@ -103,6 +116,14 @@
     (map-set user-daily-withdrawn user (+ current-withdrawn amount))
     (map-set user-daily-reset-time user current-block)))
 
+(define-private (requires-multisig (amount uint))
+  (>= amount (var-get multisig-amount-threshold)))
+
+(define-private (get-next-request-id)
+  (let ((current-nonce (var-get withdrawal-request-nonce)))
+    (var-set withdrawal-request-nonce (+ current-nonce u1))
+    (+ current-nonce u1)))
+
 (define-private (perform-withdrawal-transfer (recipient principal) (amount uint))
   (as-contract (stx-transfer? amount tx-sender recipient)))
 
@@ -166,7 +187,9 @@
       (ok amount))))
 
 (define-public (withdraw (amount uint))
-  (safe-withdraw-internal tx-sender amount))
+  (if (requires-multisig amount)
+      (request-multisig-withdrawal amount)
+      (safe-withdraw-internal tx-sender amount)))
 
 (define-public (emergency-withdraw)
   (begin
@@ -205,6 +228,80 @@
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
     (var-set daily-withdrawal-limit limit)
     (ok limit)))
+
+(define-public (request-multisig-withdrawal (amount uint))
+  (begin
+    (asserts! (var-get contract-initialized) ERR_NOT_INITIALIZED)
+    (try! (validate-amount amount))
+    (try! (check-emergency-stop))
+    (try! (is-contract-caller))
+    
+    (let ((user-balance (get-user-balance tx-sender))
+          (request-id (get-next-request-id)))
+      (asserts! (>= user-balance amount) ERR_INSUFFICIENT_BALANCE)
+      
+      (map-set withdrawal-requests request-id {
+        user: tx-sender,
+        amount: amount,
+        approvals-count: u0,
+        executed: false,
+        created-at: burn-block-height
+      })
+      (ok request-id))))
+
+(define-public (approve-withdrawal-request (request-id uint))
+  (begin
+    (asserts! (var-get contract-initialized) ERR_NOT_INITIALIZED)
+    (asserts! (default-to false (map-get? authorized-approvers tx-sender)) ERR_UNAUTHORIZED_APPROVER)
+    
+    (match (map-get? withdrawal-requests request-id)
+      request-data (begin
+        (asserts! (not (get executed request-data)) ERR_WITHDRAWAL_ALREADY_EXECUTED)
+        (asserts! (not (default-to false (map-get? withdrawal-approvers {request-id: request-id, approver: tx-sender}))) ERR_ALREADY_APPROVED)
+        
+        (map-set withdrawal-approvers {request-id: request-id, approver: tx-sender} true)
+        (map-set withdrawal-requests request-id (merge request-data {approvals-count: (+ (get approvals-count request-data) u1)}))
+        (ok request-id))
+      ERR_WITHDRAWAL_REQUEST_NOT_FOUND)))
+
+(define-public (execute-approved-withdrawal (request-id uint))
+  (begin
+    (asserts! (var-get contract-initialized) ERR_NOT_INITIALIZED)
+    (try! (check-emergency-stop))
+    
+    (match (map-get? withdrawal-requests request-id)
+      request-data (begin
+        (asserts! (not (get executed request-data)) ERR_WITHDRAWAL_ALREADY_EXECUTED)
+        (asserts! (>= (get approvals-count request-data) (var-get multisig-threshold)) ERR_INSUFFICIENT_APPROVERS)
+        
+        (map-set withdrawal-requests request-id (merge request-data {executed: true}))
+        (safe-withdraw-internal (get user request-data) (get amount request-data)))
+      ERR_WITHDRAWAL_REQUEST_NOT_FOUND)))
+
+(define-public (set-multisig-threshold (threshold uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (> threshold u0) ERR_INVALID_AMOUNT)
+    (var-set multisig-threshold threshold)
+    (ok threshold)))
+
+(define-public (set-multisig-amount-threshold (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (var-set multisig-amount-threshold amount)
+    (ok amount)))
+
+(define-public (authorize-approver (approver principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (map-set authorized-approvers approver true)
+    (ok approver)))
+
+(define-public (revoke-approver (approver principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (map-set authorized-approvers approver false)
+    (ok approver)))
 
 (define-read-only (get-balance (user principal))
   (ok (get-user-balance user)))
@@ -290,3 +387,21 @@
     (ok (if (>= last-reset daily-start)
             (default-to u0 (map-get? user-daily-withdrawn user))
             u0))))
+
+(define-read-only (get-multisig-threshold)
+  (ok (var-get multisig-threshold)))
+
+(define-read-only (get-multisig-amount-threshold)
+  (ok (var-get multisig-amount-threshold)))
+
+(define-read-only (get-withdrawal-request (request-id uint))
+  (ok (map-get? withdrawal-requests request-id)))
+
+(define-read-only (is-authorized-approver (approver principal))
+  (ok (default-to false (map-get? authorized-approvers approver))))
+
+(define-read-only (get-request-approval-status (request-id uint) (approver principal))
+  (ok (default-to false (map-get? withdrawal-approvers {request-id: request-id, approver: approver}))))
+
+(define-read-only (get-withdrawal-request-nonce)
+  (ok (var-get withdrawal-request-nonce)))
