@@ -13,10 +13,14 @@
 (define-constant ERR_WITHDRAWAL_REQUEST_NOT_FOUND (err u111))
 (define-constant ERR_WITHDRAWAL_ALREADY_EXECUTED (err u112))
 (define-constant ERR_UNAUTHORIZED_APPROVER (err u113))
+(define-constant ERR_ACCOUNT_STILL_ACTIVE (err u114))
+(define-constant ERR_NO_BENEFICIARY_SET (err u115))
+(define-constant ERR_NOT_BENEFICIARY (err u116))
 (define-constant DEFAULT_WITHDRAWAL_DELAY u144)
 (define-constant DEFAULT_DAILY_LIMIT u1000000)
 (define-constant DEFAULT_MULTISIG_THRESHOLD u2)
 (define-constant DEFAULT_MULTISIG_AMOUNT_THRESHOLD u500000)
+(define-constant DEFAULT_INACTIVITY_PERIOD u4320)
 (define-constant BLOCKS_PER_DAY u144)
 
 (define-data-var contract-initialized bool false)
@@ -28,6 +32,7 @@
 (define-data-var multisig-threshold uint DEFAULT_MULTISIG_THRESHOLD)
 (define-data-var multisig-amount-threshold uint DEFAULT_MULTISIG_AMOUNT_THRESHOLD)
 (define-data-var withdrawal-request-nonce uint u0)
+(define-data-var inactivity-period uint DEFAULT_INACTIVITY_PERIOD)
 
 (define-map user-balances principal uint)
 (define-map withdrawal-locks principal bool)
@@ -39,6 +44,8 @@
 (define-map withdrawal-requests uint {user: principal, amount: uint, approvals-count: uint, executed: bool, created-at: uint})
 (define-map withdrawal-approvers {request-id: uint, approver: principal} bool)
 (define-map authorized-approvers principal bool)
+(define-map account-beneficiaries principal principal)
+(define-map last-activity principal uint)
 
 (define-private (is-contract-caller)
   (if (is-eq contract-caller tx-sender)
@@ -124,6 +131,15 @@
     (var-set withdrawal-request-nonce (+ current-nonce u1))
     (+ current-nonce u1)))
 
+(define-private (update-activity (user principal))
+  (map-set last-activity user burn-block-height))
+
+(define-private (is-account-inactive (account principal))
+  (let ((last-active (default-to u0 (map-get? last-activity account)))
+        (current-block burn-block-height)
+        (inactivity-threshold (var-get inactivity-period)))
+    (>= (- current-block last-active) inactivity-threshold)))
+
 (define-private (perform-withdrawal-transfer (recipient principal) (amount uint))
   (as-contract (stx-transfer? amount tx-sender recipient)))
 
@@ -184,6 +200,7 @@
       (update-total-deposits amount)
       (increment-deposit-count tx-sender)
       (update-last-deposit-time tx-sender)
+      (update-activity tx-sender)
       (ok amount))))
 
 (define-public (withdraw (amount uint))
@@ -303,6 +320,54 @@
     (map-set authorized-approvers approver false)
     (ok approver)))
 
+(define-public (set-beneficiary (beneficiary principal))
+  (begin
+    (asserts! (var-get contract-initialized) ERR_NOT_INITIALIZED)
+    (try! (is-contract-caller))
+    (map-set account-beneficiaries tx-sender beneficiary)
+    (update-activity tx-sender)
+    (ok beneficiary)))
+
+(define-public (remove-beneficiary)
+  (begin
+    (asserts! (var-get contract-initialized) ERR_NOT_INITIALIZED)
+    (try! (is-contract-caller))
+    (map-delete account-beneficiaries tx-sender)
+    (update-activity tx-sender)
+    (ok true)))
+
+(define-public (proof-of-life)
+  (begin
+    (asserts! (var-get contract-initialized) ERR_NOT_INITIALIZED)
+    (try! (is-contract-caller))
+    (update-activity tx-sender)
+    (ok burn-block-height)))
+
+(define-public (recover-inactive-account (account principal))
+  (begin
+    (asserts! (var-get contract-initialized) ERR_NOT_INITIALIZED)
+    (try! (is-contract-caller))
+    
+    (match (map-get? account-beneficiaries account)
+      beneficiary (begin
+        (asserts! (is-eq tx-sender beneficiary) ERR_NOT_BENEFICIARY)
+        (asserts! (is-account-inactive account) ERR_ACCOUNT_STILL_ACTIVE)
+        
+        (let ((account-balance (get-user-balance account)))
+          (asserts! (> account-balance u0) ERR_INSUFFICIENT_BALANCE)
+          (set-user-balance account u0)
+          (set-user-balance tx-sender (+ (get-user-balance tx-sender) account-balance))
+          (update-activity tx-sender)
+          (ok account-balance)))
+      ERR_NO_BENEFICIARY_SET)))
+
+(define-public (set-inactivity-period (period uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (> period u0) ERR_INVALID_AMOUNT)
+    (var-set inactivity-period period)
+    (ok period)))
+
 (define-read-only (get-balance (user principal))
   (ok (get-user-balance user)))
 
@@ -405,3 +470,27 @@
 
 (define-read-only (get-withdrawal-request-nonce)
   (ok (var-get withdrawal-request-nonce)))
+
+(define-read-only (get-beneficiary (account principal))
+  (ok (map-get? account-beneficiaries account)))
+
+(define-read-only (get-last-activity (account principal))
+  (ok (default-to u0 (map-get? last-activity account))))
+
+(define-read-only (get-inactivity-period)
+  (ok (var-get inactivity-period)))
+
+(define-read-only (get-account-activity-status (account principal))
+  (let ((last-active (default-to u0 (map-get? last-activity account)))
+        (current-block burn-block-height)
+        (inactivity-threshold (var-get inactivity-period))
+        (beneficiary (map-get? account-beneficiaries account)))
+    (ok {
+      last-activity: last-active,
+      current-block: current-block,
+      inactivity-threshold: inactivity-threshold,
+      blocks-inactive: (- current-block last-active),
+      is-inactive: (is-account-inactive account),
+      has-beneficiary: (is-some beneficiary),
+      beneficiary: beneficiary
+    })))
