@@ -228,6 +228,22 @@
       (asserts! (> withdraw-amount u0) ERR_INSUFFICIENT_BALANCE)
       (safe-withdraw-internal tx-sender withdraw-amount))))
 
+(define-public (transfer-balance (to principal) (amount uint))
+  (begin
+    (asserts! (var-get contract-initialized) ERR_NOT_INITIALIZED)
+    (try! (validate-amount amount))
+    (try! (check-emergency-stop))
+    (try! (is-contract-caller))
+    
+    (let ((from tx-sender)
+          (from-balance (get-user-balance tx-sender))
+          (to-balance (get-user-balance to)))
+      (asserts! (>= from-balance amount) ERR_INSUFFICIENT_BALANCE)
+      (set-user-balance from (- from-balance amount))
+      (set-user-balance to (+ to-balance amount))
+      (update-activity from)
+      (ok amount))))
+
 (define-public (set-emergency-stop (stop bool))
   (begin
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
